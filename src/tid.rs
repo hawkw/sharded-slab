@@ -83,10 +83,13 @@ impl<C: cfg::Config> Tid<C> {
 }
 
 impl<C> Tid<C> {
+    // Associated integer limits were stabilized after our Rust 1.42 minimum.
+    const POISONED_ID: usize = !0;
+
     #[cold]
     fn poisoned() -> Self {
         Self {
-            id: std::usize::MAX,
+            id: Self::POISONED_ID,
             _not_send: PhantomData,
             _cfg: PhantomData,
         }
@@ -94,7 +97,7 @@ impl<C> Tid<C> {
 
     /// Returns true if the local thread ID was accessed while unwinding.
     pub(crate) fn is_poisoned(&self) -> bool {
-        self.id == std::usize::MAX
+        self.id == Self::POISONED_ID
     }
 }
 
