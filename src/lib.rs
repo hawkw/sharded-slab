@@ -1016,7 +1016,7 @@ where
 
 unsafe impl<T, C> Send for OwnedEntry<T, C>
 where
-    T: Sync,
+    T: Send + Sync,
     C: cfg::Config,
 {
 }

@@ -1172,7 +1172,7 @@ where
 
 unsafe impl<T, C> Send for OwnedRef<T, C>
 where
-    T: Sync + Clear + Default,
+    T: Send + Sync + Clear + Default,
     C: cfg::Config,
 {
 }
@@ -1336,7 +1336,7 @@ where
 
 unsafe impl<T, C> Send for OwnedRefMut<T, C>
 where
-    T: Sync + Clear + Default,
+    T: Send + Sync + Clear + Default,
     C: cfg::Config,
 {
 }
