@@ -758,3 +758,33 @@ fn owned_entry_drop_from_other_threads() {
         assert!(slab.get(key2).is_none());
     });
 }
+
+#[test]
+fn racy_remove_while_guarded() {
+    run_model("racy_remove_while_guarded", || {
+        let slab = Arc::new(Slab::new());
+        let (dropped, item) = AssertDropped::new(1);
+        let key = slab.insert(item).expect("insert");
+        let guard = slab.get(key).expect("get");
+
+        let s1 = slab.clone();
+        let s2 = slab.clone();
+        let t1 = thread::spawn(move || s1.remove(key));
+        let t2 = thread::spawn(move || s2.remove(key));
+
+        let r1 = t1.join().expect("thread 1 should not panic");
+        let r2 = t2.join().expect("thread 2 should not panic");
+
+        assert!(
+            r1 ^ r2,
+            "exactly one remove should win: r1={}, r2={}",
+            r1,
+            r2
+        );
+        assert_eq!(guard.val, 1);
+        drop(guard);
+
+        assert!(slab.get(key).is_none());
+        dropped.assert_dropped();
+    });
+}

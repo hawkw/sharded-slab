@@ -161,15 +161,21 @@ where
     T: Clear + Default,
     C: cfg::Config,
 {
+    #[inline]
     pub(crate) fn init_with<U>(
         &self,
         mut init: impl FnMut(usize, &page::Slot<T, C>) -> Option<U>,
     ) -> Option<U> {
-        // Can we fit the value into an exist`ing page?
-        for (page_idx, page) in self.shared.iter().enumerate() {
-            let local = self.local(page_idx);
+        #[cfg(debug_assertions)]
+        debug_assert_eq_in_drop!(
+            Tid::<C>::current().as_usize(),
+            self.tid,
+            "tried to access local data from another thread!"
+        );
 
-            test_println!("-> page {}; {:?}; {:?}", page_idx, local, page);
+        // Can we fit the value into an existing page?
+        for (page, local) in self.shared.iter().zip(self.local.iter()) {
+            test_println!("-> page; {:?}; {:?}", local, page);
 
             if let Some(res) = page.init_with(local, &mut init) {
                 return Some(res);
@@ -301,25 +307,32 @@ where
         );
         // It's okay for this to be relaxed. The value is only ever stored by
         // the thread that corresponds to the index, and we are that thread.
-        let shard = self.shards[idx].load(Relaxed).unwrap_or_else(|| {
-            let ptr = Box::into_raw(Box::new(alloc::Track::new(Shard::new(idx))));
-            test_println!("-> allocated new shard for index {} at {:p}", idx, ptr);
-            self.shards[idx].set(ptr);
-            let mut max = self.max.load(Acquire);
-            while max < idx {
-                match self.max.compare_exchange(max, idx, AcqRel, Acquire) {
-                    Ok(_) => break,
-                    Err(actual) => max = actual,
-                }
-            }
-            test_println!("-> highest index={}, prev={}", std::cmp::max(max, idx), max);
-            unsafe {
-                // Safety: we just put it there!
-                &*ptr
-            }
-            .get_ref()
-        });
+        let shard = match self.shards[idx].load(Relaxed) {
+            Some(shard) => shard,
+            None => self.alloc_shard(idx),
+        };
         (tid, shard)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_shard(&self, idx: usize) -> &Shard<T, C> {
+        let ptr = Box::into_raw(Box::new(alloc::Track::new(Shard::new(idx))));
+        test_println!("-> allocated new shard for index {} at {:p}", idx, ptr);
+        self.shards[idx].set(ptr);
+        let mut max = self.max.load(Acquire);
+        while max < idx {
+            match self.max.compare_exchange(max, idx, AcqRel, Acquire) {
+                Ok(_) => break,
+                Err(actual) => max = actual,
+            }
+        }
+        test_println!("-> highest index={}, prev={}", std::cmp::max(max, idx), max);
+        unsafe {
+            // Safety: we just put it there!
+            &*ptr
+        }
+        .get_ref()
     }
 
     pub(crate) fn iter_mut(&mut self) -> IterMut<'_, T, C> {

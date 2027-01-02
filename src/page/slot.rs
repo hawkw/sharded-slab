@@ -4,7 +4,7 @@ use crate::sync::{
     hint, UnsafeCell,
 };
 use crate::{cfg, clear::Clear, Pack, Tid};
-use std::{fmt, marker::PhantomData, mem, ptr, thread};
+use std::{fmt, marker::PhantomData, mem, ptr};
 
 pub(crate) struct Slot<T, C> {
     lifecycle: AtomicUsize,
@@ -158,74 +158,100 @@ where
         }
     }
 
-    /// Marks this slot to be released, returning `true` if the slot can be
-    /// mutated *now* and `false` otherwise.
+    /// Marks this slot to be released or releases it immediately in a single CAS
+    /// when it is `Present` with zero outstanding references.
     ///
-    /// This method checks if there are any references to this slot. If there _are_ valid
-    /// references, it just marks them for modification and returns and the next thread calling
-    /// either `clear_storage` or `remove_value` will try and modify the storage
-    fn mark_release(&self, gen: Generation<C>) -> Option<bool> {
+    /// Returns `true` if this call either released the slot or marked it for
+    /// deferred release when outstanding guards drop, and `false` if the slot
+    /// was already removed, already marked, or at a different generation.
+    #[inline]
+    fn try_release_with<F, M>(
+        &self,
+        gen: Generation<C>,
+        offset: usize,
+        free: &F,
+        mutator: M,
+    ) -> bool
+    where
+        F: FreeList<C>,
+        M: FnOnce(Option<&mut T>) -> bool,
+    {
         let mut lifecycle = self.lifecycle.load(Ordering::Acquire);
-        let mut curr_gen;
+        let next_gen = gen.advance();
 
-        // Try to advance the slot's state to "MARKED", which indicates that it
-        // should be removed when it is no longer concurrently accessed.
         loop {
-            curr_gen = LifecycleGen::from_packed(lifecycle).0;
+            let curr_gen = LifecycleGen::<C>::from_packed(lifecycle).0;
             test_println!(
-                "-> mark_release; gen={:?}; current_gen={:?};",
+                "-> try_release_with; gen={:?}; current_gen={:?};",
                 gen,
                 curr_gen
             );
 
             // Is the slot still at the generation we are trying to remove?
             if gen != curr_gen {
-                return None;
+                return false;
             }
 
             let state = Lifecycle::<C>::from_packed(lifecycle).state;
-            test_println!("-> mark_release; state={:?};", state);
+            test_println!("-> try_release_with; state={:?};", state);
             match state {
-                State::Removing => {
-                    test_println!("--> mark_release; cannot release (already removed!)");
-                    return None;
-                }
-                State::Marked => {
-                    test_println!("--> mark_release; already marked;");
-                    break;
+                State::Removing | State::Marked => {
+                    test_println!("--> try_release_with; already marked or removing");
+                    return false;
                 }
                 State::Present => {}
-            };
+            }
 
-            // Set the new state to `MARKED`.
-            let new_lifecycle = Lifecycle::<C>::MARKED.pack(lifecycle);
-            test_println!(
-                "-> mark_release; old_lifecycle={:#x}; new_lifecycle={:#x};",
-                lifecycle,
-                new_lifecycle
-            );
-
-            match self.lifecycle.compare_exchange(
-                lifecycle,
-                new_lifecycle,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => {
-                    test_println!("-> mark_release; retrying");
-                    lifecycle = actual;
+            let refs = RefCount::<C>::from_packed(lifecycle);
+            if refs.value == 0 {
+                // Fast path: no outstanding references, so advance the
+                // generation and transition straight to `Removing` in one CAS.
+                let new_lifecycle = LifecycleGen(next_gen).pack(State::Removing as usize);
+                match self.lifecycle.compare_exchange(
+                    lifecycle,
+                    new_lifecycle,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        test_println!("-> try_release_with; released in single CAS");
+                        let res = self
+                            .item
+                            .with_mut(|item| mutator(Some(unsafe { &mut *item })));
+                        free.push(offset, self);
+                        return res;
+                    }
+                    Err(actual) => {
+                        test_println!("-> try_release_with; retrying single CAS");
+                        lifecycle = actual;
+                    }
+                }
+            } else {
+                // Outstanding references exist: mark the slot so the last guard
+                // clears it on drop.
+                let new_lifecycle = Lifecycle::<C>::MARKED.pack(lifecycle);
+                test_println!(
+                    "-> try_release_with; old_lifecycle={:#x}; new_lifecycle={:#x};",
+                    lifecycle,
+                    new_lifecycle
+                );
+                match self.lifecycle.compare_exchange(
+                    lifecycle,
+                    new_lifecycle,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        test_println!("-> try_release_with; marked; refs={:?};", refs);
+                        return true;
+                    }
+                    Err(actual) => {
+                        test_println!("-> try_release_with; retrying mark");
+                        lifecycle = actual;
+                    }
                 }
             }
         }
-
-        // Unpack the current reference count to see if we can remove the slot now.
-        let refs = RefCount::<C>::from_packed(lifecycle);
-        test_println!("-> mark_release: marked; refs={:?};", refs);
-
-        // Are there currently outstanding references to the slot? If so, it
-        // will have to be removed when those references are dropped.
-        Some(refs.value == 0)
     }
 
     /// Mutates this slot.
@@ -237,66 +263,63 @@ where
         M: FnOnce(Option<&mut T>) -> R,
     {
         let mut lifecycle = self.lifecycle.load(Ordering::Acquire);
-        let mut advanced = false;
         // Exponential spin backoff while waiting for the slot to be released.
         let mut spin_exp = 0;
         let next_gen = gen.advance();
         loop {
             let current_gen = LifecycleGen::from_packed(lifecycle).0;
-            test_println!("-> release_with; lifecycle={:#x}; expected_gen={:?}; current_gen={:?}; next_gen={:?};",
+            let state = Lifecycle::<C>::from_packed(lifecycle).state;
+            test_println!(
+                "-> release_with; lifecycle={:#x}; state={:?}; expected_gen={:?}; current_gen={:?}; next_gen={:?};",
                 lifecycle,
+                state,
                 gen,
                 current_gen,
                 next_gen
             );
 
-            // First, make sure we are actually able to remove the value.
-            // If we're going to remove the value, the generation has to match
-            // the value that `remove_value` was called with...unless we've
-            // already stored the new generation.
-            if (!advanced) && gen != current_gen {
+            // Make sure we are actually able to remove the value: the generation
+            // must match and the slot must not already be in `Removing` state
+            // (empty, on the free list, or being initialized).
+            if gen != current_gen || state == State::Removing {
                 test_println!("-> already removed!");
                 return mutator(None);
             }
 
+            let new_lifecycle =
+                LifecycleGen(next_gen).pack(Lifecycle::<C>::REMOVING.pack(lifecycle));
             match self.lifecycle.compare_exchange(
                 lifecycle,
-                LifecycleGen(next_gen).pack(lifecycle),
+                new_lifecycle,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
                 Ok(actual) => {
-                    // If we're in this state, we have successfully advanced to
-                    // the next generation.
-                    advanced = true;
-
-                    // Make sure that there are no outstanding references.
-                    let refs = RefCount::<C>::from_packed(actual);
+                    // We have atomically claimed removal by advancing to
+                    // `next_gen` and setting `State::Removing`. Wait for any
+                    // outstanding references to drop to 0.
+                    let mut refs = RefCount::<C>::from_packed(actual);
                     test_println!("-> advanced gen; lifecycle={:#x}; refs={:?};", actual, refs);
-                    if refs.value == 0 {
-                        test_println!("-> ok to remove!");
-                        // safety: we've modified the generation of this slot and any other thread
-                        // calling this method will exit out at the generation check above in the
-                        // next iteraton of the loop.
-                        let value = self
-                            .item
-                            .with_mut(|item| mutator(Some(unsafe { &mut *item })));
-                        free.push(offset, self);
-                        return value;
+                    while refs.value != 0 {
+                        test_println!("-> refs={:?}; spin...", refs);
+                        exponential_backoff(&mut spin_exp);
+                        let cur = self.lifecycle.load(Ordering::Acquire);
+                        refs = RefCount::<C>::from_packed(cur);
                     }
 
-                    // Otherwise, a reference must be dropped before we can
-                    // remove the value. Spin here until there are no refs remaining...
-                    test_println!("-> refs={:?}; spin...", refs);
-
-                    // Back off, spinning and possibly yielding.
-                    exponential_backoff(&mut spin_exp);
+                    test_println!("-> ok to remove!");
+                    // safety: we've advanced the generation and set `Removing`,
+                    // and observed `refs == 0` with Acquire ordering, so no
+                    // other thread holds a reference or can claim this slot.
+                    let value = self
+                        .item
+                        .with_mut(|item| mutator(Some(unsafe { &mut *item })));
+                    free.push(offset, self);
+                    return value;
                 }
                 Err(actual) => {
                     test_println!("-> retrying; lifecycle={:#x};", actual);
                     lifecycle = actual;
-                    // The state changed; reset the spin backoff.
-                    spin_exp = 0;
                 }
             }
         }
@@ -378,31 +401,14 @@ where
         offset: usize,
         free: &F,
     ) -> bool {
-        let should_remove = match self.mark_release(gen) {
-            // If `mark_release` returns `Some`, a value exists at this
-            // generation. The bool inside this option indicates whether or not
-            // _we're_ allowed to remove the value.
-            Some(should_remove) => should_remove,
-            // Otherwise, the generation we tried to remove has already expired,
-            // and we did not mark anything for removal.
-            None => {
-                test_println!(
-                    "-> try_remove_value; nothing exists at generation={:?}",
-                    gen
-                );
-                return false;
+        self.try_release_with(gen, offset, free, |item| {
+            if let Some(item) = item {
+                let _ = item.take();
+                true
+            } else {
+                false
             }
-        };
-
-        test_println!("-> try_remove_value; marked!");
-
-        if should_remove {
-            // We're allowed to remove the slot now!
-            test_println!("-> try_remove_value; can remove now");
-            self.remove_value(gen, offset, free);
-        }
-
-        true
+        })
     }
 
     #[inline]
@@ -442,31 +448,11 @@ where
         offset: usize,
         free: &F,
     ) -> bool {
-        let should_clear = match self.mark_release(gen) {
-            // If `mark_release` returns `Some`, a value exists at this
-            // generation. The bool inside this option indicates whether or not
-            // _we're_ allowed to clear the value.
-            Some(should_clear) => should_clear,
-            // Otherwise, the generation we tried to remove has already expired,
-            // and we did not mark anything for removal.
-            None => {
-                test_println!(
-                    "-> try_clear_storage; nothing exists at generation={:?}",
-                    gen
-                );
-                return false;
-            }
-        };
-
-        test_println!("-> try_clear_storage; marked!");
-
-        if should_clear {
-            // We're allowed to remove the slot now!
-            test_println!("-> try_remove_value; can clear now");
-            return self.clear_storage(gen, offset, free);
-        }
-
-        true
+        self.try_release_with(gen, offset, free, |item| {
+            let cleared = item.map(Clear::clear).is_some();
+            test_println!("-> cleared: {}", cleared);
+            cleared
+        })
     }
 
     /// Clear this slot's storage
@@ -489,49 +475,22 @@ where
 }
 
 impl<T, C: cfg::Config> Slot<T, C> {
+    #[inline]
     fn release(&self) -> bool {
-        let mut lifecycle = self.lifecycle.load(Ordering::Acquire);
-        loop {
-            let refs = RefCount::<C>::from_packed(lifecycle);
-            let state = Lifecycle::<C>::from_packed(lifecycle).state;
-            let gen = LifecycleGen::<C>::from_packed(lifecycle).0;
-
-            // Are we the last guard, and is the slot marked for removal?
-            let dropping = refs.value == 1 && state == State::Marked;
-            let new_lifecycle = if dropping {
-                // If so, we want to advance the state to "removing".
-                // Also, reset the ref count to 0.
-                LifecycleGen(gen).pack(State::Removing as usize)
-            } else {
-                // Otherwise, just subtract 1 from the ref count.
-                refs.decr().pack(lifecycle)
-            };
-
-            test_println!(
-                "-> drop guard: state={:?}; gen={:?}; refs={:?}; lifecycle={:#x}; new_lifecycle={:#x}; dropping={:?}",
-                state,
-                gen,
-                refs,
-                lifecycle,
-                new_lifecycle,
-                dropping
-            );
-            match self.lifecycle.compare_exchange(
-                lifecycle,
-                new_lifecycle,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    test_println!("-> drop guard: done;  dropping={:?}", dropping);
-                    return dropping;
-                }
-                Err(actual) => {
-                    test_println!("-> drop guard; retry, actual={:#x}", actual);
-                    lifecycle = actual;
-                }
-            }
-        }
+        let prev = self
+            .lifecycle
+            .fetch_sub(1 << RefCount::<C>::SHIFT, Ordering::AcqRel);
+        let dropping = (prev & (RefCount::<C>::MASK | Lifecycle::<C>::MASK))
+            == ((1 << RefCount::<C>::SHIFT) | (State::Marked as usize));
+        test_println!(
+            "-> drop guard: state={:?}; gen={:?}; refs={:?}; prev_lifecycle={:#x}; dropping={:?}",
+            Lifecycle::<C>::from_packed(prev).state,
+            LifecycleGen::<C>::from_packed(prev).0,
+            RefCount::<C>::from_packed(prev),
+            prev,
+            dropping
+        );
+        dropping
     }
 }
 
@@ -716,11 +675,6 @@ impl<C: cfg::Config> RefCount<C> {
 
         Some(Self::from_usize(self.value + 1))
     }
-
-    #[inline]
-    fn decr(self) -> Self {
-        Self::from_usize(self.value - 1)
-    }
 }
 
 impl<C> fmt::Debug for RefCount<C> {
@@ -829,6 +783,7 @@ impl<T, C: cfg::Config> InitGuard<T, C> {
         Guard { slot: self.slot }
     }
 
+    #[inline]
     unsafe fn release2(&mut self, new_refs: usize) -> bool {
         test_println!(
             "InitGuard::release; curr_lifecycle={:?}; downgrading={}",
@@ -840,65 +795,28 @@ impl<T, C: cfg::Config> InitGuard<T, C> {
             return false;
         }
         self.released = true;
-        let mut curr_lifecycle = self.curr_lifecycle;
         let slot = self.slot.as_ref();
+        debug_assert_eq_in_drop!(
+            Lifecycle::<C>::from_packed(self.curr_lifecycle).state,
+            State::Removing,
+            "InitGuard must hold an exclusive Removing slot"
+        );
+        debug_assert_eq_in_drop!(
+            RefCount::<C>::from_packed(self.curr_lifecycle).value,
+            0,
+            "InitGuard must have zero outstanding references"
+        );
         let new_lifecycle = LifecycleGen::<C>::from_packed(self.curr_lifecycle)
             .pack(Lifecycle::<C>::PRESENT.pack(new_refs));
 
-        match slot.lifecycle.compare_exchange(
-            curr_lifecycle,
-            new_lifecycle,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                test_println!("--> advanced to PRESENT; done");
-                return false;
-            }
-            Err(actual) => {
-                test_println!(
-                    "--> lifecycle changed; actual={:?}",
-                    Lifecycle::<C>::from_packed(actual)
-                );
-                curr_lifecycle = actual;
-            }
-        }
-
-        // if the state was no longer the prior state, we are now responsible
-        // for releasing the slot.
-        loop {
-            let refs = RefCount::<C>::from_packed(curr_lifecycle);
-            let state = Lifecycle::<C>::from_packed(curr_lifecycle).state;
-
-            test_println!(
-                "-> InitGuard::release; lifecycle={:#x}; state={:?}; refs={:?};",
-                curr_lifecycle,
-                state,
-                refs,
-            );
-
-            debug_assert!(state == State::Marked || thread::panicking(), "state was not MARKED; someone else has removed the slot while we have exclusive access!\nactual={:?}", state);
-            debug_assert!(refs.value == 0 || thread::panicking(), "ref count was not 0; someone else has referenced the slot while we have exclusive access!\nactual={:?}", refs);
-
-            let new_lifecycle = LifecycleGen(self.generation()).pack(State::Removing as usize);
-
-            match slot.lifecycle.compare_exchange(
-                curr_lifecycle,
-                new_lifecycle,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    test_println!("-> InitGuard::RELEASE: done!");
-                    return true;
-                }
-                Err(actual) => {
-                    debug_assert!(thread::panicking(), "we should not have to retry this CAS!");
-                    test_println!("-> InitGuard::release; retry, actual={:#x}", actual);
-                    curr_lifecycle = actual;
-                }
-            }
-        }
+        // While the slot is in `State::Removing` with `refs == 0` and owned
+        // exclusively by this `InitGuard`, no other thread can transition
+        // `lifecycle` (`get`, `try_release_with`, and `release_with` all reject
+        // `State::Removing`). A `Release` store therefore publishes the
+        // initialized item and transitions to `Present` without an atomic RMW.
+        slot.lifecycle.store(new_lifecycle, Ordering::Release);
+        test_println!("--> advanced to PRESENT; done");
+        false
     }
 }
 

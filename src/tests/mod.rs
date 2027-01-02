@@ -67,6 +67,8 @@ pub(crate) mod util {
 
 #[cfg(not(loom))]
 mod custom_config;
+#[cfg(not(loom))]
+mod lifecycle_regression;
 #[cfg(loom)]
 mod loom_pool;
 #[cfg(loom)]
