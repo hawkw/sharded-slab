@@ -146,24 +146,15 @@ where
         test_println!("-> local head {:?}", head);
 
         // are there any items on the local free list? (fast path)
-        let head = if head < self.size {
-            head
+        if head < self.size {
+            Some(head)
         } else {
             // slow path: if the local free list is empty, pop all the items on
             // the remote free list.
             let head = self.remote.pop_all();
 
             test_println!("-> remote head {:?}", head);
-            head?
-        };
-
-        // if the head is still null, both the local and remote free lists are
-        // empty --- we can't fit any more items on this page.
-        if head == Self::NULL {
-            test_println!("-> NULL! {:?}", head);
-            None
-        } else {
-            Some(head)
+            head
         }
     }
 
@@ -260,6 +251,7 @@ where
     T: Clear + Default,
     C: cfg::Config,
 {
+    #[inline]
     pub(crate) fn init_with<U>(
         &self,
         local: &Local,

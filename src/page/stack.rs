@@ -15,7 +15,14 @@ impl<C: cfg::Config> TransferStack<C> {
         }
     }
 
+    #[inline]
     pub(super) fn pop_all(&self) -> Option<usize> {
+        // Avoid an unconditional atomic RMW (`swap`) when the remote free list
+        // is already empty, which is the common case while scanning full pages.
+        if self.head.load(Ordering::Relaxed) == super::Addr::<C>::NULL {
+            test_println!("-> pop_all: empty");
+            return None;
+        }
         let val = self.head.swap(super::Addr::<C>::NULL, Ordering::Acquire);
         test_println!("-> pop {:#x}", val);
         if val == super::Addr::<C>::NULL {
